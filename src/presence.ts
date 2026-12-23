@@ -11,6 +11,8 @@ export interface DiscordRpcOptions {
   customText?: string;
   hideProjectText?: string;
   providerIcons?: Record<string, string>;
+  idleMinutes?: number;
+  resetHours?: number;
 }
 
 export interface SessionUsage {
@@ -88,12 +90,142 @@ export function normalizeModel(model: ModelRef): ModelRef {
   return { providerID: raw.slice(0, slash), modelID: raw.slice(slash + 1) };
 }
 
+export interface PresenceGateOptions {
+  readonly idleMs: number;
+  readonly resetMs: number;
+  readonly clientTtlMs: number;
+  readonly lossGraceMs: number;
+}
+
+export class PresenceGate {
+  private readonly clients = new Map<string, number>();
+  private onChange: ((visible: boolean) => void) | null = null;
+  private enabled = true;
+  private visible = false;
+  private activityAt = 0;
+  private clientLossAt = 0;
+  private hiddenSince = 0;
+  private segmentStart = 0;
+  private elapsedMs = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly options: PresenceGateOptions) {}
+
+  attach(onChange: (visible: boolean) => void): void {
+    this.onChange = onChange;
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  isVisible(): boolean {
+    return this.visible;
+  }
+
+  setEnabled(enabled: boolean): boolean {
+    this.enabled = enabled;
+    this.evaluate(Date.now());
+    return this.enabled;
+  }
+
+  markActivity(): void {
+    const now = Date.now();
+    this.activityAt = now;
+    this.evaluate(now);
+  }
+
+  ping(id: string, activity: boolean): void {
+    const now = Date.now();
+    this.clients.set(id, now);
+    if (activity) this.activityAt = now;
+    this.evaluate(now);
+  }
+
+  detach(id: string): void {
+    const now = Date.now();
+    this.clients.delete(id);
+    if (this.liveClients(now) === 0) this.clientLossAt = now;
+    this.evaluate(now);
+  }
+
+  /** Start of the current visible run, shifted back by the time already counted. */
+  startTimestamp(): number {
+    return this.segmentStart - this.elapsedMs;
+  }
+
+  dispose(): void {
+    this.clearTimer();
+  }
+
+  private liveClients(now: number): number {
+    let live = 0;
+    for (const seen of this.clients.values()) if (now - seen < this.options.clientTtlMs) live++;
+    return live;
+  }
+
+  // pre-loss activity only survives the loss grace, so closing the UI hides at once
+  private expiry(): number {
+    const idle = this.activityAt + this.options.idleMs;
+    if (this.clientLossAt > 0 && this.activityAt <= this.clientLossAt) {
+      return Math.min(idle, this.clientLossAt + this.options.lossGraceMs);
+    }
+    return idle;
+  }
+
+  private evaluate(now: number): void {
+    const active = this.enabled && this.activityAt > 0 && now < this.expiry();
+    if (active !== this.visible) {
+      if (active) {
+        if (this.hiddenSince > 0 && now - this.hiddenSince >= this.options.resetMs) this.elapsedMs = 0;
+        this.segmentStart = now;
+      } else {
+        if (this.segmentStart > 0) this.elapsedMs += now - this.segmentStart;
+        this.hiddenSince = now;
+      }
+      this.visible = active;
+      this.onChange?.(active);
+    }
+    this.schedule(now);
+  }
+
+  private schedule(now: number): void {
+    this.clearTimer();
+    if (!this.visible) return;
+    let deadline = this.expiry();
+    for (const seen of this.clients.values()) {
+      const expiry = seen + this.options.clientTtlMs;
+      if (expiry < deadline) deadline = expiry;
+    }
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.expire(Date.now());
+    }, Math.max(1, deadline - now + 1));
+    this.timer.unref?.();
+  }
+
+  private expire(now: number): void {
+    const before = this.liveClients(now);
+    for (const [id, seen] of this.clients) if (now - seen >= this.options.clientTtlMs) this.clients.delete(id);
+    if (before > 0 && this.liveClients(now) === 0) this.clientLossAt = now;
+    this.evaluate(now);
+  }
+
+  private clearTimer(): void {
+    if (!this.timer) return;
+    clearTimeout(this.timer);
+    this.timer = null;
+  }
+}
+
 export class Presence {
   private options: DiscordRpcOptions;
   private client: Client | null = null;
   private ready = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly startedAt = Date.now();
+  private visible = true;
+  private gate: PresenceGate | null = null;
 
   private readonly sessions = new Set<string>();
   private readonly parents = new Map<string, string | undefined>();
@@ -110,6 +242,18 @@ export class Presence {
 
   setOptions(next: DiscordRpcOptions): void {
     this.options = { ...this.options, ...next };
+  }
+
+  attachGate(gate: PresenceGate): void {
+    this.gate = gate;
+    gate.attach((visible) => this.setVisible(visible));
+    this.setVisible(gate.isVisible());
+  }
+
+  setVisible(visible: boolean): void {
+    if (this.visible === visible) return;
+    this.visible = visible;
+    this.flush();
   }
 
   start(): void {
@@ -130,6 +274,8 @@ export class Presence {
   }
 
   dispose(): void {
+    this.gate?.dispose();
+    this.gate = null;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -207,22 +353,31 @@ export class Presence {
   flush(): void {
     const details = this.buildDetails();
     const state = this.buildState();
-    debugLog({ type: "flush", details, state, connected: Boolean(this.client?.isConnected) });
+    debugLog({ type: "flush", details, state, connected: Boolean(this.client?.isConnected), visible: this.visible });
 
     const client = this.client;
     if (!client || !client.isConnected) return;
 
+    if (!this.visible) {
+      client.user?.clearActivity()?.catch?.((error: unknown) => debugLog({ type: "activity.clear.failed", error: String(error) }));
+      return;
+    }
+
     client.user
       ?.setActivity({
-        details: this.buildDetails(),
-        state: this.buildState(),
-        startTimestamp: this.startedAt,
+        details,
+        state,
+        startTimestamp: this.startTimestamp(),
         largeImageKey: OPENCODE_ASSET_KEY,
         largeImageText: "OpenCode",
         smallImageKey: this.model ? this.iconFor(this.model.providerID) : undefined,
         smallImageText: this.model ? `${this.model.providerID}/${this.model.modelID}` : undefined,
       })
-      ?.catch?.(() => {});
+      ?.catch?.((error: unknown) => debugLog({ type: "activity.set.failed", error: String(error) }));
+  }
+
+  private startTimestamp(): number {
+    return this.gate ? this.gate.startTimestamp() : this.startedAt;
   }
 
   private iconFor(providerID: string): string {

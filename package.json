@@ -1,6 +1,6 @@
 {
   "name": "opencode-rpc",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
   "license": "MIT",
   "author": "butterbrodskiy",
@@ -34,6 +34,10 @@
     "./server": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
     }
   },
   "oc-plugin": [

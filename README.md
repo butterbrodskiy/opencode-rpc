@@ -46,6 +46,26 @@ opencode plugin opencode-rpc@latest --global --force
 
 ## configuration
 
+OpenCode 2 reads options from the `plugins` entry:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-rpc",
+      "options": {
+        "clientId": "1234567890",
+        "showProject": true,
+        "showTokens": true,
+        "showCost": true
+      }
+    }
+  ]
+}
+```
+
+OpenCode 1 reads them from `plugin_config`:
+
 ```json
 {
   "plugin": ["opencode-rpc"],
@@ -55,7 +75,6 @@ opencode plugin opencode-rpc@latest --global --force
       "showProject": true,
       "showTokens": true,
       "showCost": true
-      ...
     }
   }
 }
@@ -72,8 +91,28 @@ opencode plugin opencode-rpc@latest --global --force
 | `customText` | `Working on` | Text before the project name |
 | `hideProjectText` | `something...` | Text used when the project name is hidden |
 | `providerIcons` | `{}` | Override or add provider icons, keyed by provider ID |
+| `idleMinutes` | `15` | Minutes without activity before the presence is hidden |
+| `resetHours` | `4` | Hours away before the elapsed timer restarts from zero |
 
 Put a `.hiderpc` file in a project to force `showProject = false` for that project only.
+
+### when the presence is shown
+
+The presence follows opencode usage, not the background service:
+
+- any activity (a prompt, an agent step, opening a session, ...) shows it
+- after `idleMinutes` without activity it is hidden and the elapsed timer pauses
+- the next activity shows it again and resumes the timer where it stopped
+- after `resetHours` away the timer restarts from `0:00:00`
+- the terminal TUI reports when it is alive, so quitting it hides the presence within seconds instead of waiting out the idle window
+
+OpenCode 2 keeps its background service running after the TUI exits, and the desktop app and the browser do not load plugins, so for those the idle window is the only signal available.
+
+### /rpc
+
+Run `/rpc` (also in the command palette) to toggle the presence on and off. The choice is stored globally and survives restarts.
+
+OpenCode 2 only: OpenCode 1 runs the plugin inside the TUI process, so the presence already goes away when the TUI exits.
 
 ### debugging
 
